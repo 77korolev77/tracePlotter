@@ -7,7 +7,8 @@ GUI для построения сигналов из .trc (PCAN) файлов �
 Окно графика:
   • слева — область построения;
   • справа — QTabWidget с тремя вкладками:
-      – «Настройки графика»          — сетка, легенда, фон, пределы осей;
+      – «Настройки графика»          — сетка, легенда, фон, пределы осей,
+        сохранение конфигурации в .txt;
       – «Редактирование отображения» — заголовок, подписи, стиль, оси кривых;
       – «Кривые на графике»          — таблица кривых с чекбоксами видимости,
         колонкой «Ось» и колонкой «Значение» (значение в точке выделителя X).
@@ -22,6 +23,11 @@ GUI для построения сигналов из .trc (PCAN) файлов �
 нового названия оси. Двойной ЛКМ по заголовку графика — диалог ввода
 названия графика. Заголовок можно скрыть чекбоксом
 «Показывать заголовок» на вкладке «Редактирование отображения».
+
+Конфигурация графика (кривые, цвета, названия осей/кривых, фон)
+сохраняется в .txt (JSON-формат) и загружается из главного окна
+кнопкой «Построить по конфигурации...». Проверяется совпадение имени
+DBC-файла; отсутствующие сигналы показываются в QMessageBox и журнале.
 
 Масштабирование мышью (mouse mode = RectMode):
 ЛКМ-протяжка (область), Shift+ЛКМ (только X), Ctrl+ЛКМ (только Y),
@@ -51,7 +57,7 @@ from PyQt5.QtWidgets import (
     QTreeWidgetItem, QSplitter, QTabWidget, QPlainTextEdit, QFileDialog,
     QColorDialog, QMessageBox, QProgressBar, QDialog, QGroupBox,
     QFormLayout, QGridLayout, QAbstractItemView, QFrame,
-    QStyledItemDelegate, QInputDialog,
+    QStyledItemDelegate, QInputDialog, QMenu,   # <-- добавили QMenu
 )
 
 import pyqtgraph as pg
@@ -90,6 +96,7 @@ MARKERS = ['none', 'o', 's', 't', 'd', '+', 'x', 'p', 'h', 'star']
 
 TIME_SCALE_TO_SECONDS = 1.0 / 1000.0
 CURSOR_COLOR = (220, 50, 50, 220)
+CONFIG_VERSION = 1
 
 # Отступ автомасштаба по Y: 10 % от размаха (max-min) сверху и снизу
 AUTO_SCALE_PAD_FRAC = 0.10
@@ -382,9 +389,9 @@ def sanitize_filename(s, default='signals', ext=''):
     s = (s or '').strip()
     if not s:
         s = default
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', s)
     if ext and not s.lower().endswith(ext):
         s += ext
-    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', s)
     return s
 
 
@@ -430,6 +437,22 @@ def padded_range(dmin, dmax):
     return dmin - pad, dmax + pad
 
 
+def color_to_list(rgb):
+    """(r,g,b) в [0,1] -> [R,G,B] в [0,255]."""
+    if rgb is None:
+        return None
+    return [int(max(0, min(1, rgb[0])) * 255),
+            int(max(0, min(1, rgb[1])) * 255),
+            int(max(0, min(1, rgb[2])) * 255)]
+
+
+def list_to_color(rgb255):
+    """[R,G,B] в [0,255] -> (r,g,b) в [0,1]."""
+    if rgb255 is None:
+        return None
+    return (rgb255[0] / 255.0, rgb255[1] / 255.0, rgb255[2] / 255.0)
+
+
 # ---------------------------------------------------------------------------
 # Дерево сигналов: Signal слева (2/3), Unit справа (1/3)
 # ---------------------------------------------------------------------------
@@ -450,6 +473,7 @@ class SignalsTree(QTreeWidget):
         self.setColumnWidth(0, signal_w)
         self.setColumnWidth(1, unit_w)
         self._widths_applied = True
+
 
 
 # ---------------------------------------------------------------------------
@@ -653,7 +677,6 @@ class MultiAxisPlotWidget(pg.GraphicsLayoutWidget):
             if ev.button() == Qt.LeftButton:
                 scene_pos = self.mapToScene(ev.pos())
 
-                # Главная (левая) ось
                 try:
                     left_axis = self.main_plot.getAxis('left')
                     if left_axis is not None:
@@ -666,7 +689,6 @@ class MultiAxisPlotWidget(pg.GraphicsLayoutWidget):
                 except Exception:
                     pass
 
-                # Дополнительные оси
                 for i, info in enumerate(self.extra_axes):
                     try:
                         r = info['axis'].sceneBoundingRect()
@@ -678,7 +700,6 @@ class MultiAxisPlotWidget(pg.GraphicsLayoutWidget):
                     except Exception:
                         pass
 
-                # Заголовок
                 try:
                     title = self.main_plot.titleLabel
                     if title is not None and title.isVisible():
@@ -1010,7 +1031,6 @@ class PlotWindow(QDialog):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        # Верхняя строка — один переключатель меню графика
         top_row = QHBoxLayout()
         self.show_menu_cb = QCheckBox('Показать меню графика')
         self.show_menu_cb.setChecked(True)
@@ -1019,7 +1039,6 @@ class PlotWindow(QDialog):
         top_row.addStretch()
         layout.addLayout(top_row)
 
-        # Splitter: слева график, справа меню-вкладки
         plot_area = QSplitter(Qt.Horizontal)
         plot_area.setChildrenCollapsible(True)
         plot_area.setHandleWidth(4)
@@ -1063,6 +1082,11 @@ class PlotWindow(QDialog):
 
         b = QPushButton('Авто-диапазон (все оси)')
         b.clicked.connect(self._on_middle_click_auto_limits)
+        v.addWidget(b)
+
+        b = QPushButton('💾 Сохранить конфигурацию...')
+        b.setToolTip('Сохранить кривые, цвета, названия осей и фон в .txt')
+        b.clicked.connect(self.save_config)
         v.addWidget(b)
 
         grid_box = QGroupBox('Сетка')
@@ -1630,7 +1654,6 @@ class PlotWindow(QDialog):
 
     # ------------------------------------------------------------- отрисовка
     def _save_current_view(self):
-        """Сохранить текущие диапазоны осей (X главного + Y каждой оси)."""
         saved_x = None
         saved_ys = []
         try:
@@ -1649,7 +1672,6 @@ class PlotWindow(QDialog):
         return saved_x, saved_ys
 
     def _restore_view(self, saved_x, saved_ys):
-        """Восстановить сохранённые диапазоны осей."""
         if saved_x is not None:
             try:
                 self.plot_widget.set_xlim(saved_x[0], saved_x[1])
@@ -1668,7 +1690,6 @@ class PlotWindow(QDialog):
             pass
 
     def redraw(self, preserve_view=False):
-        # --- сохранить вид, если запрошено ---
         saved_x = None
         saved_ys = []
         if preserve_view:
@@ -1762,7 +1783,6 @@ class PlotWindow(QDialog):
         self.plot_widget.main_plot.setTitle(
             title_text, color=self._fg_qcolor.name())
 
-        # Применить видимость заголовка (setTitle всегда делает его видимым)
         try:
             title_lbl = self.plot_widget.main_plot.titleLabel
             if title_lbl is not None:
@@ -1775,8 +1795,11 @@ class PlotWindow(QDialog):
             self.side_legend_cb.blockSignals(True)
             self.side_legend_cb.setChecked(self.show_legend)
             self.side_legend_cb.blockSignals(False)
+        if hasattr(self, 'title_visible_cb'):
+            self.title_visible_cb.blockSignals(True)
+            self.title_visible_cb.setChecked(self.title_visible)
+            self.title_visible_cb.blockSignals(False)
 
-        # --- восстановить вид или пересчитать пределы ---
         restored = (
             preserve_view and saved_x is not None
             and len(saved_ys) == len(self.plots_per_axes)
@@ -2011,7 +2034,6 @@ class PlotWindow(QDialog):
             p['legend_label'] = new_stored
             display = new_stored
 
-        # Обновляем только легенду, без перестроения дерева
         try:
             curve = self._curve_objects.get((ai, j))
             legend = self.plot_widget.legend
@@ -2119,7 +2141,6 @@ class PlotWindow(QDialog):
 
     # ------------------- Редактирование по двойному клику -------------------
     def _on_axis_double_clicked(self, ai):
-        """Двойной клик по оси на графике — запросить новое название."""
         if ai >= len(self.plots_per_axes):
             return
         if ai < len(self.axis_labels) and self.axis_labels[ai]:
@@ -2144,7 +2165,6 @@ class PlotWindow(QDialog):
             f'обновлена (двойной клик).')
 
     def _on_title_double_clicked(self):
-        """Двойной клик по заголовку — запросить новое название графика."""
         if not self.title_visible:
             return
         if self.custom_title:
@@ -2455,6 +2475,95 @@ class PlotWindow(QDialog):
         self.app.log(
             f'Пределы оси №{ai + 1} графика #{self.index} сброшены в авто.')
 
+    # ---------------- Сохранение конфигурации графика ----------------
+    def _build_config(self):
+        """Собрать словарь конфигурации для сохранения в .txt."""
+        bg = None
+        if self.background_color is not None:
+            bg = [self.background_color.red(),
+                  self.background_color.green(),
+                  self.background_color.blue()]
+
+        axes = []
+        for ai, plots in enumerate(self.plots_per_axes):
+            ax_color = None
+            if ai < len(self.axes_colors) and self.axes_colors[ai] is not None:
+                ax_color = color_to_list(self.axes_colors[ai])
+
+            y_lim = list(self.y_limits[ai]) if ai < len(self.y_limits) else [None, None]
+
+            curves = []
+            for p in plots:
+                curve_color = p.get('color')
+                if curve_color is not None:
+                    curve_color = color_to_list(curve_color)
+                curves.append({
+                    'msg_name': p.get('msgName', ''),
+                    'sig_name': p.get('sigName') or p.get('label', ''),
+                    'label': p.get('label', ''),
+                    'legend_label': p.get('legend_label'),
+                    'color': curve_color,
+                    'line_style': p.get('lineStyle', '-'),
+                    'line_width': float(p.get('lineWidth', 1.5)),
+                    'marker': p.get('marker', 'none'),
+                    'marker_size': float(p.get('markerSize', 6)),
+                    'visible': bool(p.get('visible', True)),
+                })
+
+            axes.append({
+                'label': (self.axis_labels[ai]
+                          if ai < len(self.axis_labels) else None),
+                'color': ax_color,
+                'y_limits': y_lim,
+                'curves': curves,
+            })
+
+        return {
+            'version': CONFIG_VERSION,
+            'dbc_file': getattr(self.app, 'dbc_path', '') or '',
+            'background_color': bg,
+            'custom_title': self.custom_title,
+            'title_visible': bool(self.title_visible),
+            'show_legend': bool(self.show_legend),
+            'x_limits': [self.x_limits[0], self.x_limits[1]],
+            'axes': axes,
+        }
+
+    def save_config(self):
+        """Сохранить конфигурацию графика в .txt (JSON-формат)."""
+        default_name = sanitize_filename(
+            self.custom_title or self.window_title, 'plot', '.txt')
+        start_dir = getattr(self.app, 'last_config_dir', os.getcwd())
+        if not os.path.isdir(start_dir):
+            start_dir = os.getcwd()
+        start_path = os.path.join(start_dir, default_name)
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, 'Сохранить конфигурацию графика', start_path,
+            'Text files (*.txt);;All files (*)')
+        if not path:
+            return
+        if not path.lower().endswith('.txt'):
+            path += '.txt'
+
+        # Запоминаем путь
+        self.app.last_config_dir = os.path.dirname(path)
+        self.app.prefs['lastConfigDir'] = self.app.last_config_dir
+        save_prefs(self.app.prefs)
+
+        config = self._build_config()
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(config, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            QMessageBox.warning(
+                self, 'Ошибка сохранения',
+                f'Не удалось сохранить конфигурацию:\n{e}')
+            self.app.log(f'Ошибка сохранения конфигурации: {e}')
+            return
+
+        self.app.log(f'Конфигурация графика #{self.index} сохранена: {path}')
+
 
 # ---------------------------------------------------------------------------
 # Разбор TRC в фоновом потоке
@@ -2496,6 +2605,7 @@ class MainWindow(QMainWindow):
         self.id_map = {}
         self.id_count_map = {}
         self.dbc = None
+        self.dbc_path = ''
         self.fig_counter = 0
         self.plot_windows = []
         self.custom_axis_color = None
@@ -2506,6 +2616,7 @@ class MainWindow(QMainWindow):
         self.last_trc_dir = self.prefs.get('lastTrcDir', os.getcwd())
         self.last_dbc_dir = self.prefs.get('lastDbcDir', os.getcwd())
         self.last_export_dir = self.prefs.get('lastExportDir', os.getcwd())
+        self.last_config_dir = self.prefs.get('lastConfigDir', os.getcwd())
 
         self._build_ui()
         self.log('Приложение готово.')
@@ -2519,6 +2630,8 @@ class MainWindow(QMainWindow):
         self.log('Двойной ЛКМ по оси = переименовать ось; '
                  'по заголовку = переименовать график.')
         self.log('СКМ по графику — сброс пределов осей в «авто».')
+        self.log('«Сохранить конфигурацию...» — на вкладке «Настройки графика».')
+        self.log('«Построить по конфигурации...» — на вкладке «Построение».')
         if not HAS_SCIPY:
             self.log('Внимание: scipy не установлен — экспорт .mat недоступен.')
 
@@ -2625,37 +2738,58 @@ class MainWindow(QMainWindow):
         build_box = QGroupBox('Построение')
         bb = QVBoxLayout(build_box)
 
+        # --- Кнопки в одной строке ---
+        row = QHBoxLayout()
         self.plot_btn = QPushButton('Построить график')
         self.plot_btn.setStyleSheet('font-weight: bold; padding: 6px;')
         self.plot_btn.clicked.connect(self.on_plot)
-        bb.addWidget(self.plot_btn)
+        row.addWidget(self.plot_btn)
 
-        self.add_mode_cb = QCheckBox('Добавить к выбранному графику')
-        bb.addWidget(self.add_mode_cb)
-
-        row = QHBoxLayout()
-        row.addWidget(QLabel('Ось:'))
-        self.add_coords_combo = QComboBox()
-        self.add_coords_combo.addItem('Ось 1')
-        row.addWidget(self.add_coords_combo, stretch=1)
+        self.add_to_plot_btn = QPushButton('Добавить к выбранному графику')
+        self.add_to_plot_btn.clicked.connect(self.on_add_to_selected)
+        row.addWidget(self.add_to_plot_btn)
         bb.addLayout(row)
 
+        # --- Построить по конфигурации (вернули) ---
+        self.plot_from_config_btn = QPushButton(
+            'Построить по конфигурации (.txt)...')
+        self.plot_from_config_btn.clicked.connect(self.on_load_config)
+        bb.addWidget(self.plot_from_config_btn)
+
+        # --- Два списка рядом: «Окно для добавления» (слева) и «Ось» (справа) ---
+        #     Оформлены так же, как блок «Сигналы» (QLabel + QTreeWidget).
         row = QHBoxLayout()
-        row.addWidget(QLabel('Окно для добавления:'))
-        self.target_combo = QComboBox()
-        self.target_combo.currentIndexChanged.connect(self.on_target_changed)
-        row.addWidget(self.target_combo, stretch=1)
+
+        col1 = QVBoxLayout()
+        col1.setContentsMargins(0, 0, 0, 0)
+        col1.setSpacing(2)
+        col1.addWidget(QLabel('Окно для добавления:'))
+        self.target_tree = QTreeWidget()
+        self.target_tree.setHeaderLabels(['График'])
+        self.target_tree.setRootIsDecorated(False)
+        self.target_tree.setAlternatingRowColors(True)
+        self.target_tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.target_tree.setMinimumHeight(120)
+        self.target_tree.itemSelectionChanged.connect(self.on_target_changed)
+        col1.addWidget(self.target_tree)
+        row.addLayout(col1, 1)
+
+        col2 = QVBoxLayout()
+        col2.setContentsMargins(0, 0, 0, 0)
+        col2.setSpacing(2)
+        col2.addWidget(QLabel('Ось:'))
+        self.add_coords_tree = QTreeWidget()
+        self.add_coords_tree.setHeaderLabels(['Ось'])
+        self.add_coords_tree.setRootIsDecorated(False)
+        self.add_coords_tree.setAlternatingRowColors(True)
+        self.add_coords_tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.add_coords_tree.setMinimumHeight(120)
+        col2.addWidget(self.add_coords_tree)
+        row.addLayout(col2, 1)
+
         bb.addLayout(row)
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel('Цвет новой оси:'))
-        self.color_btn = QPushButton('Авто')
-        self.color_btn.clicked.connect(self.on_pick_axis_color)
-        row.addWidget(self.color_btn, stretch=1)
-        b = QPushButton('Сброс')
-        b.clicked.connect(self.on_reset_axis_color)
-        row.addWidget(b)
-        bb.addLayout(row)
+        # (Блок «Цвет новой оси» УДАЛЁН — по требованию.)
 
         hint = QLabel('Масштабирование мышью: ЛКМ-протяжка = область; '
                       'Shift+ЛКМ = только по X; Ctrl+ЛКМ = только по Y; '
@@ -2850,9 +2984,11 @@ class MainWindow(QMainWindow):
 
         try:
             self.dbc = parse_dbc(path)
+            self.dbc_path = path
         except Exception as e:
             self.log(f'Ошибка при разборе DBC: {e}')
             self.dbc = None
+            self.dbc_path = ''
             self.msg_tree.clear()
             self.sig_tree.clear()
             return
@@ -2939,20 +3075,34 @@ class MainWindow(QMainWindow):
             pass
         self.refresh_target_list()
         self.log('Окно графика закрыто.')
+        self.refresh_target_list()
 
     def refresh_target_list(self):
-        old = self.target_combo.currentIndex()
-        self.target_combo.blockSignals(True)
-        self.target_combo.clear()
-        if not self.plot_windows:
-            self.target_combo.addItem('(нет открытых графиков)')
-        else:
-            for pw in self.plot_windows:
-                self.target_combo.addItem(
-                    f'График #{pw.index} — {pw.window_title}')
-            if 0 <= old < len(self.plot_windows):
-                self.target_combo.setCurrentIndex(old)
-        self.target_combo.blockSignals(False)
+        if not hasattr(self, 'target_tree'):
+            return
+
+        # сохранить текущий выбор
+        old_idx = None
+        sel = self.target_tree.selectedItems()
+        if sel:
+            old_idx = sel[0].data(0, Qt.UserRole)
+
+        self.target_tree.blockSignals(True)
+        self.target_tree.clear()
+        to_select = None
+        for i, pw in enumerate(self.plot_windows):
+            item = QTreeWidgetItem([f'График #{pw.index} — {pw.window_title}'])
+            item.setData(0, Qt.UserRole, i)
+            self.target_tree.addTopLevelItem(item)
+            if i == old_idx:
+                to_select = item
+        self.target_tree.blockSignals(False)
+
+        if to_select is not None:
+            self.target_tree.setCurrentItem(to_select)
+        elif self.target_tree.topLevelItemCount() > 0:
+            self.target_tree.setCurrentItem(self.target_tree.topLevelItem(0))
+
         self.refresh_coord_list()
 
     def on_target_changed(self):
@@ -2961,26 +3111,56 @@ class MainWindow(QMainWindow):
     def get_current_plot_window(self):
         if not self.plot_windows:
             return None
-        idx = self.target_combo.currentIndex()
-        if idx < 0 or idx >= len(self.plot_windows):
+        if not hasattr(self, 'target_tree'):
+            return None
+        sel = self.target_tree.selectedItems()
+        if not sel:
+            return None
+        idx = sel[0].data(0, Qt.UserRole)
+        if idx is None or idx < 0 or idx >= len(self.plot_windows):
             return None
         return self.plot_windows[idx]
 
     def refresh_coord_list(self):
+        if not hasattr(self, 'add_coords_tree'):
+            return
+
+        # сохранить текущий выбор
+        old_idx = None
+        sel = self.add_coords_tree.selectedItems()
+        if sel:
+            old_idx = sel[0].data(0, Qt.UserRole)
+
         pw = self.get_current_plot_window()
-        old = self.add_coords_combo.currentIndex()
-        self.add_coords_combo.blockSignals(True)
-        self.add_coords_combo.clear()
+
+        self.add_coords_tree.blockSignals(True)
+        self.add_coords_tree.clear()
+        to_select = None
+
         if pw is None:
-            self.add_coords_combo.addItem('Ось 1')
-            self.add_coords_combo.addItem('Новая ось')
+            # нет цели для добавления — список осей пуст
+            pass
         else:
-            for k in range(len(pw.plots_per_axes)):
-                self.add_coords_combo.addItem(f'Ось {k + 1}')
-            self.add_coords_combo.addItem('Новая ось')
-            if 0 <= old < self.add_coords_combo.count():
-                self.add_coords_combo.setCurrentIndex(old)
-        self.add_coords_combo.blockSignals(False)
+            n_axes = len(pw.plots_per_axes)
+            for k in range(n_axes):
+                item = QTreeWidgetItem([f'Ось {k + 1}'])
+                item.setData(0, Qt.UserRole, k)
+                self.add_coords_tree.addTopLevelItem(item)
+                if k == old_idx:
+                    to_select = item
+            item = QTreeWidgetItem(['Новая ось'])
+            item.setData(0, Qt.UserRole, n_axes)
+            self.add_coords_tree.addTopLevelItem(item)
+            if old_idx == n_axes:
+                to_select = item
+
+        self.add_coords_tree.blockSignals(False)
+
+        if to_select is not None:
+            self.add_coords_tree.setCurrentItem(to_select)
+        elif self.add_coords_tree.topLevelItemCount() > 0:
+            self.add_coords_tree.setCurrentItem(
+                self.add_coords_tree.topLevelItem(0))
 
     def on_close_all_plots(self):
         n = len(self.plot_windows)
@@ -2995,6 +3175,20 @@ class MainWindow(QMainWindow):
         self.log(f'Закрыто графиков: {n}')
 
     def on_plot(self):
+        """Кнопка «Построить график» — всегда создаёт новое окно."""
+        self._do_plot(add_mode=False)
+
+    def on_add_to_selected(self):
+        """Кнопка «Добавить к выбранному графику»."""
+        if not self.plot_windows:
+            self.log('Нет открытых графиков. Сначала постройте график.')
+            return
+        if self.get_current_plot_window() is None:
+            self.log('Не выбрано окно для добавления.')
+            return
+        self._do_plot(add_mode=True)
+
+    def _do_plot(self, add_mode):
         if not self.messages:
             self.log('Сначала нажмите «Читать TRC».')
             return
@@ -3059,20 +3253,27 @@ class MainWindow(QMainWindow):
             new_plots.append({
                 't': t_arr, 'v': v_arr, 'label': label,
                 'msgName': msg_def['name'],
+                'sigName': sig['name'],
+                'unit': sig['unit'],
                 'color': None, 'lineStyle': '-', 'lineWidth': 1.5,
                 'marker': 'none', 'markerSize': 6,
                 'visible': True,
             })
 
-        add_mode = self.add_mode_cb.isChecked()
         target = self.get_current_plot_window() if add_mode else None
 
         if target is not None:
-            coord_choice = self.add_coords_combo.currentIndex()
+            sel = self.add_coords_tree.selectedItems()
+            if not sel:
+                self.log('Не выбрана ось для добавления.')
+                return
+            coord_choice = sel[0].data(0, Qt.UserRole)
             n_axes = len(target.plots_per_axes)
+            if coord_choice is None:
+                coord_choice = n_axes
             if coord_choice < 0 or coord_choice > n_axes:
                 coord_choice = n_axes
-            target.add_plots(new_plots, coord_choice, self.custom_axis_color)
+            target.add_plots(new_plots, coord_choice, None)
             if coord_choice >= n_axes:
                 self.log(f'Добавлено {len(new_plots)} сигнал(ов) в новую ось '
                          f'№{n_axes + 1} графика #{target.index}.')
@@ -3085,7 +3286,7 @@ class MainWindow(QMainWindow):
             title = f"График #{self.fig_counter} — {msg_def['name']}"
             pw = PlotWindow(self, self.fig_counter, title)
             pw.plots_per_axes = [new_plots]
-            pw.axes_colors = [self.custom_axis_color]
+            pw.axes_colors = [None]
             pw.y_limits = [[None, None]]
             pw.axis_labels = [None]
             pw.closed.connect(self.on_plot_window_closed)
@@ -3097,13 +3298,213 @@ class MainWindow(QMainWindow):
             self.log(f'Открыт {title}: {len(new_plots)} сигнал(ов) '
                      f'по {len(match_idx)} сообщениям.')
 
+    # ---------------- Построение графика по конфигурации ----------------
+    def on_load_config(self):
+        """Выбрать .txt-конфигурацию и построить по ней график."""
+        if not self.messages:
+            self.log('Сначала нажмите «Читать TRC».')
+            return
+        if self.dbc is None:
+            self.log('Сначала загрузите DBC файл.')
+            return
+
+        start = self.last_config_dir if os.path.isdir(
+            self.last_config_dir) else os.getcwd()
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Выберите конфигурацию графика', start,
+            'Text files (*.txt);;All files (*)')
+        if not path:
+            return
+
+        self.last_config_dir = os.path.dirname(path)
+        self.prefs['lastConfigDir'] = self.last_config_dir
+        save_prefs(self.prefs)
+
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+        except Exception as e:
+            QMessageBox.warning(
+                self, 'Ошибка чтения',
+                f'Не удалось прочитать конфигурацию:\n{e}')
+            self.log(f'Ошибка чтения конфигурации: {e}')
+            return
+
+        # Проверка совпадения имени DBC
+        cfg_dbc = config.get('dbc_file') or ''
+        if cfg_dbc:
+            cfg_name = os.path.basename(cfg_dbc).lower()
+            cur_name = os.path.basename(self.dbc_path).lower() \
+                if self.dbc_path else ''
+            if cfg_name != cur_name:
+                msg = (f'Имя DBC в конфигурации ({cfg_name}) '
+                       f'не совпадает с загруженным ({cur_name}).')
+                QMessageBox.warning(self, 'Несовпадение DBC', msg)
+                self.log(msg)
+                return
+
+        self._build_plot_from_config(config, path)
+
+    def _build_plot_from_config(self, config, path):
+        """Построить PlotWindow по словарю конфигурации."""
+        axes_cfg = config.get('axes', [])
+        if not axes_cfg:
+            QMessageBox.warning(
+                self, 'Пустая конфигурация',
+                'В конфигурации нет ни одной оси/кривой.')
+            self.log('Пустая конфигурация: нет осей.')
+            return
+
+        missing = []
+        new_axes = []
+
+        for ax_cfg in axes_cfg:
+            new_curves = []
+            for curve_cfg in ax_cfg.get('curves', []):
+                msg_name = curve_cfg.get('msg_name', '')
+                sig_name = curve_cfg.get('sig_name', '')
+
+                # Ищем сообщение в DBC
+                msg_def = None
+                for m in self.dbc['messages']:
+                    if m['name'] == msg_name:
+                        msg_def = m
+                        break
+                if msg_def is None:
+                    missing.append(
+                        f'{msg_name}.{sig_name} — сообщение не найдено в DBC')
+                    continue
+
+                # Ищем сигнал в сообщении
+                sig = None
+                for s in msg_def['signals']:
+                    if s['name'] == sig_name:
+                        sig = s
+                        break
+                if sig is None:
+                    missing.append(
+                        f'{msg_name}.{sig_name} — сигнал не найден в DBC')
+                    continue
+
+                # Ищем данные в TRC
+                match_idx = self.id_map.get(msg_def['id'], [])
+                if not match_idx:
+                    missing.append(
+                        f'{msg_name}.{sig_name} — нет данных в TRC')
+                    continue
+
+                n = len(match_idx)
+                t_arr = np.zeros(n)
+                v_arr = np.zeros(n)
+                for k, mi in enumerate(match_idx):
+                    m = self.messages[mi]
+                    data = m['data']
+                    if sig['byteorder'] == '1':
+                        v = extract_intel(data, sig['start'], sig['len'],
+                                          sig['sign'] == '-',
+                                          sig['scale'], sig['offset'])
+                    else:
+                        v = extract_motorola(data, sig['start'], sig['len'],
+                                             sig['sign'] == '-',
+                                             sig['scale'], sig['offset'])
+                    t_arr[k] = m['time']
+                    v_arr[k] = v
+
+                label = sig['name']
+                if sig['unit']:
+                    label = f"{sig['name']} [{sig['unit']}]"
+
+                color = list_to_color(curve_cfg.get('color'))
+
+                new_curves.append({
+                    't': t_arr, 'v': v_arr, 'label': label,
+                    'msgName': msg_name,
+                    'sigName': sig['name'],
+                    'unit': sig['unit'],
+                    'color': color,
+                    'lineStyle': curve_cfg.get('line_style', '-'),
+                    'lineWidth': float(curve_cfg.get('line_width', 1.5)),
+                    'marker': curve_cfg.get('marker', 'none'),
+                    'markerSize': float(curve_cfg.get('marker_size', 6)),
+                    'visible': bool(curve_cfg.get('visible', True)),
+                    'legend_label': curve_cfg.get('legend_label'),
+                })
+
+            if not new_curves:
+                continue
+
+            y_lim = ax_cfg.get('y_limits', [None, None])
+            if not isinstance(y_lim, (list, tuple)) or len(y_lim) != 2:
+                y_lim = [None, None]
+            y_lim = [y_lim[0], y_lim[1]]
+
+            new_axes.append({
+                'curves': new_curves,
+                'label': ax_cfg.get('label'),
+                'color': list_to_color(ax_cfg.get('color')),
+                'y_limits': y_lim,
+            })
+
+        if missing:
+            msg = 'Отсутствуют в DBC / TRC:\n' + '\n'.join(missing)
+            QMessageBox.warning(self, 'Отсутствуют сигналы', msg)
+            for m in missing:
+                self.log(f'  ОТСУТСТВУЕТ: {m}')
+
+        if not new_axes:
+            self.log('Не удалось построить график по конфигурации: '
+                     'ни одной доступной кривой.')
+            return
+
+        self.fig_counter += 1
+        base_title = (config.get('custom_title')
+                      or os.path.splitext(os.path.basename(path))[0]
+                      or f'График #{self.fig_counter}')
+        title = base_title
+
+        pw = PlotWindow(self, self.fig_counter, title)
+        pw.plots_per_axes = [a['curves'] for a in new_axes]
+        pw.axes_colors = [a['color'] for a in new_axes]
+        pw.y_limits = [list(a['y_limits']) for a in new_axes]
+        pw.axis_labels = [a['label'] for a in new_axes]
+        pw.custom_title = config.get('custom_title')
+        pw.title_visible = bool(config.get('title_visible', True))
+        pw.show_legend = bool(config.get('show_legend', False))
+
+        bg = config.get('background_color')
+        if bg is not None and len(bg) == 3:
+            pw.background_color = QColor(int(bg[0]), int(bg[1]), int(bg[2]))
+
+        xl = config.get('x_limits', [None, None])
+        if isinstance(xl, (list, tuple)) and len(xl) == 2:
+            pw.x_limits = [xl[0], xl[1]]
+
+        pw.closed.connect(self.on_plot_window_closed)
+        pw.state_changed.connect(self.refresh_target_list)
+        self.plot_windows.append(pw)
+
+        if hasattr(pw, 'title_visible_cb'):
+            pw.title_visible_cb.blockSignals(True)
+            pw.title_visible_cb.setChecked(pw.title_visible)
+            pw.title_visible_cb.blockSignals(False)
+
+        pw.show()
+        pw.redraw()
+        self.refresh_target_list()
+
+        self.log(f'График #{self.fig_counter} построен по конфигурации: {path} '
+                 f'(осей: {len(new_axes)}, кривых: '
+                 f'{sum(len(a["curves"]) for a in new_axes)})')
+
     def on_reset_paths(self):
         self.last_trc_dir = os.getcwd()
         self.last_dbc_dir = os.getcwd()
         self.last_export_dir = os.getcwd()
+        self.last_config_dir = os.getcwd()
         self.prefs.pop('lastTrcDir', None)
         self.prefs.pop('lastDbcDir', None)
         self.prefs.pop('lastExportDir', None)
+        self.prefs.pop('lastConfigDir', None)
         save_prefs(self.prefs)
         self.log('Сохранённые пути сброшены.')
 
@@ -3145,7 +3546,6 @@ class MainWindow(QMainWindow):
         self._refresh_export_list()
         self.log(f'В список экспорта добавлено: {added}.')
 
-    # ---- Заглушки для методов экспорта, отсутствовавших в исходном файле ----
     def _refresh_export_list(self):
         if not hasattr(self, 'export_tree'):
             return
